@@ -1,15 +1,66 @@
-from typing import Iterable
+from __future__ import annotations
+from typing import Optional, Union
 from PIL import Image
 import numpy as np
+from pathlib import Path
 
-CddmFormat = Iterable[tuple[np.ndarray]]
+from ddm.utils import get_centre_matrix
+
+
+Frame = np.ndarray
+
 class Framestack:
-    def __init__(self, frames: Iterable[Image.Image]):
-        self.frames = frames
+    def __init__(self, frame_paths: list[Path]):
+        self.frame_paths = frame_paths
 
-    def to_cddm_format(self) -> CddmFormat:
-        for frame in self.frames:
-            yield (np.array(frame),)
+        self.frame_cache: list[Union[None, Frame]]
+        self.delete_cache()  # Same as resetting
 
+        self.preloaded: bool = False
+        self.crop_target: Optional[tuple[int, int]] = None
 
+    def crop(self, new_shape: tuple[int, int]) -> None:
+        self.crop_target = new_shape
+
+    def preload(self) -> None:
+        list(self)
+        self.preloaded = True
+
+    @classmethod
+    def from_folder(cls: Framestack, folder: Path, glob_pattern: str = "*.pgm") -> Framestack:
+        paths = list(folder.glob(glob_pattern))
+
+        return cls(paths)
+
+    def __len__(self) -> int:
+        return len(self.frame_cache)
+
+    def __getitem__(self, idx: int) -> Frame:
+        if self.frame_cache[idx] is None:
+            self.frame_cache[idx] = self._read_frame(self.frame_paths[idx])
+
+        if self.crop_target is not None and self.frame_cache[idx].shape != self.crop_target:
+            self.frame_cache[idx] = get_centre_matrix(self.frame_cache[idx], self.crop_target)
+
+        return self.frame_cache[idx]
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return self[0].shape
+
+    def delete_cache(self) -> None:
+        self.frame_cache = [None] * len(self.frame_paths)
+
+        self.preloaded = False
+
+    def _read_frame(self, path: Path) -> Frame:
+        frame = np.asarray(Image.open(path)).astype(float)
+
+        return frame
+
+    def to_array(self) -> np.ndarray:
+        if not self.preloaded:
+            self.preload()
+
+        return np.stack(self.frame_cache)
 
