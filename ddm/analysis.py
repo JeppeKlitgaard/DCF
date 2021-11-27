@@ -1,27 +1,29 @@
 from __future__ import annotations
 
-from typing import Any, Optional, Sequence
-from matplotlib.figure import Figure
-from scipy.linalg.matfuncs import fractional_matrix_power
-from ddm.image.frame import Framestack
-import numpy as np
-from numba import objmode, njit
-from tqdm.auto import tqdm
-from joblib import Parallel, delayed
-import scipy.fft
 import os
 from pathlib import Path
-from matplotlib import pyplot as plt
+from typing import Any, Optional, Sequence
+
+import numpy as np
+import scipy.fft
 import scipy.optimize
-from statsmodels.regression.rolling import RollingOLS
 import statsmodels.api as sm
+from matplotlib import pyplot as plt
+from matplotlib.figure import Figure
+from statsmodels.regression.rolling import RollingOLS
 
+from joblib import Parallel, delayed
+from numba import njit, objmode
 
+from tqdm.auto import tqdm
+
+from ddm.image.frame import Framestack
 from ddm.utils import log_spaced
 
 CPU_COUNT = os.cpu_count()
 
 # Most of this code is lifted shamelessly from https://github.com/MathieuLeocmach/DDM
+
 
 # @jit(parallel=True)
 def ddm(
@@ -34,9 +36,7 @@ def ddm(
 
     iqtaus = np.zeros([len(n_taus), len(radial_average.pixel_density)])
 
-    for i, n_tau in tqdm(
-        enumerate(n_taus), total=len(n_taus), disable=not progress_bar
-    ):
+    for i, n_tau in tqdm(enumerate(n_taus), total=len(n_taus), disable=not progress_bar):
         time_averaged = time_average(stack, n_tau, max_couples=max_couples)
         iqtaus[i] = radial_average(time_averaged)
 
@@ -44,9 +44,7 @@ def ddm(
 
 
 @njit(parallel=True)
-def differential_spectrum(
-    frame1: np.ndarray, frame2: np.ndarray, workers: int = 0
-) -> np.ndarray:
+def differential_spectrum(frame1: np.ndarray, frame2: np.ndarray, workers: int = 0) -> np.ndarray:
     """
     This performs an FFT on the difference between the two frames.
     """
@@ -80,8 +78,7 @@ def time_average(
 
     # This will be parallized by Numba
     sums = Parallel(n_jobs=workers)(
-        delayed(differential_spectrum)(stack[t], stack[t + n_tau])
-        for t in initial_times
+        delayed(differential_spectrum)(stack[t], stack[t + n_tau]) for t in initial_times
     )
 
     avg_fft = np.sum(sums, axis=0)
@@ -99,7 +96,10 @@ class RadialAverager(object):
     """Radial average of a 2D array centred on (0,0), like the result of fft2d."""
 
     def __init__(self, shape: tuple[int, int]) -> None:
-        """A RadialAverager instance can process only arrays of a given shape, fixed at instanciation."""
+        """
+        A RadialAverager instance can process only arrays of a given shape,
+        fixed at instanciation.
+        """
         self.shape = shape
 
         if len(shape) != 2:
@@ -107,8 +107,7 @@ class RadialAverager(object):
 
         # Calculate a matrix of distances in frequency space
         self.dists = np.sqrt(
-            np.fft.fftfreq(shape[0])[:, None] ** 2
-            + np.fft.fftfreq(shape[1])[None, :] ** 2
+            np.fft.fftfreq(shape[0])[:, None] ** 2 + np.fft.fftfreq(shape[1])[None, :] ** 2
         )
 
         # Dump the cross
@@ -144,11 +143,21 @@ class DDM:
         self.framerate = framerate
         self.micrometre_per_pixel = micrometre_per_pixel
 
+        self.taus: Optional[np.ndarray] = None
+        self.iqtaus: Optional[np.ndarray] = None
+        self.tau_range: Optional[tuple[int, int]] = None
+
         self.workers: int = workers or os.cpu_count()
 
         self.radial_averager = RadialAverager(stack.shape)
 
-        self.iqtaus: Optional[np.ndarray] = None
+    def _require_attr(self, attr: str) -> None:
+        if getattr(self, attr) is None:
+            msg = (
+                "DDM object is in illegal state for requested operation. " f"`{attr}`` must be set."
+            )
+
+            raise ValueError(msg)
 
     @classmethod
     def from_folder(
@@ -164,9 +173,7 @@ class DDM:
         return cls(stack, framerate, micrometre_per_pixel)
 
     def get_differential_spectrum(self, idx1: int, idx2: int) -> np.ndarray:
-        diff = differential_spectrum(
-            self.stack[idx1], self.stack[idx2], workers=self.workers
-        )
+        diff = differential_spectrum(self.stack[idx1], self.stack[idx2], workers=self.workers)
 
         return diff
 
@@ -240,10 +247,9 @@ class DDM:
     def analyse(
         self, taus: Sequence[int], *, max_couples: int = 50, progress_bar: bool = True
     ) -> np.ndarray:
-        iqtaus = ddm(
-            self.stack, taus, max_couples=max_couples, progress_bar=progress_bar
-        )
+        iqtaus = ddm(self.stack, taus, max_couples=max_couples, progress_bar=progress_bar)
 
+        self.taus = taus
         self.iqtaus = iqtaus
 
         return iqtaus
@@ -251,7 +257,7 @@ class DDM:
     # Post analyse tools
     @staticmethod
     def _log_ddm(parameters: Sequence[Any], taus: Sequence[float]) -> np.ndarray:
-        """
+        r"""
         $$
         I(q, τ) = A(q) * \qty[1 - f(q, τ)] + B(q)
         $$
@@ -280,26 +286,22 @@ class DDM:
         return np.log(I)
 
     @staticmethod
-    def _isf_fitter(
-        parameters: Sequence[Any], taus: Sequence[float], log_iqtau: Any
-    ) -> Any:
+    def _isf_fitter(parameters: Sequence[Any], taus: Sequence[float], log_iqtau: Any) -> Any:
         x = DDM._log_ddm(parameters, taus) - log_iqtau
 
         return x
 
-    def fit_image_structure_functions(
-        self, taus: Sequence[int], iqtaus: Optional[np.ndarray] = None
-    ) -> tuple[np.ndarray, np.ndarray]:
-        if iqtaus is None:
-            iqtaus = self.iqtaus
+    def fit_image_structure_functions(self) -> tuple[np.ndarray, np.ndarray]:
+        self._require_attr("iqtaus")
+        self._require_attr("taus")
 
-        nqs = iqtaus.shape[-1]
-        times = self.taus_to_times(taus)
+        nqs = self.iqtaus.shape[-1]
+        times = self.taus_to_times(self.taus)
 
         params = np.zeros([nqs, 3])  # 3 params
-        fitting_matrix = np.zeros(iqtaus[: self.T_MAX].T.shape)
+        fitting_matrix = np.zeros(self.iqtaus[: self.T_MAX].T.shape)
 
-        for iq, iqtau in enumerate(iqtaus[: self.T_MAX].T):
+        for iq, iqtau in enumerate(self.iqtaus[: self.T_MAX].T):
             params[iq] = scipy.optimize.leastsq(
                 self._isf_fitter,
                 [iqtau.ptp(), iqtau.min(), 1],
@@ -308,22 +310,23 @@ class DDM:
 
             fitting_matrix[iq] = np.exp(self._log_ddm(params[iq], times[: self.T_MAX]))
 
+        self.isf_fits = fitting_matrix
+        self.isf_params = params
+
         # Return last params for inspection
         return (fitting_matrix, params)
 
-    def plot_image_structure_function_params(
-        self, params: np.ndarray, iqtaus: Optional[np.ndarray] = None
-    ) -> Figure:
-        if iqtaus is None:
-            iqtaus = self.iqtaus
+    def plot_image_structure_function_params(self) -> Figure:
+        self._require_attr("iqtaus")
+        self._require_attr("isf_params")
 
-        qs = self.iqtaus_to_qs(iqtaus=iqtaus)
+        qs = self.iqtaus_to_qs(iqtaus=self.iqtaus)
 
         fig = plt.figure()
         fig.set_size_inches(10, 10)
 
-        plt.plot(qs, params[:, 0], "o")  # A
-        plt.plot(qs, params[:, 1], "o")  # B
+        plt.plot(qs, self.isf_params[:, 0], "o")  # A
+        plt.plot(qs, self.isf_params[:, 1], "o")  # B
 
         plt.xscale("log")
         plt.yscale("log")
@@ -334,9 +337,7 @@ class DDM:
         return fig
 
     @staticmethod
-    def _calculate_delta_t_qs(
-        tau_range: tuple[int, int], num_delta_t_lines: int
-    ) -> np.ndarray:
+    def _calculate_delta_t_qs(tau_range: tuple[int, int], num_delta_t_lines: int) -> np.ndarray:
         delta_t_qs = np.logspace(
             np.log10(tau_range[0]), np.log10(tau_range[1]), num_delta_t_lines, base=10
         ).astype(int)
@@ -345,19 +346,21 @@ class DDM:
 
     def plot_image_structure_functions(
         self,
-        isf_fits: np.ndarray,
-        taus: np.ndarray,
-        tau_range: tuple[int, int],
-        iqtaus: Optional[np.ndarray] = None,
+        tau_range: Optional[tuple[int, int]] = None,
         *,
         q_interval: int = 5,
         num_delta_t_lines: int = 10,
     ) -> Figure:
-        if iqtaus is None:
-            iqtaus = self.iqtaus
+        if tau_range is None:
+            self._require_attr("tau_range")
+            tau_range = self.tau_range
 
-        times = self.taus_to_times(taus)
-        qs = self.iqtaus_to_qs(iqtaus)
+        self._require_attr("iqtaus")
+        self._require_attr("taus")
+        self._require_attr("isf_fits")
+
+        times = self.taus_to_times(self.taus)
+        qs = self.iqtaus_to_qs(self.iqtaus)
 
         fig = plt.figure()
         fig.set_size_inches(20, 8)
@@ -367,11 +370,11 @@ class DDM:
         for i in range(0, len(times[: self.T_MAX]), q_interval):
             plt.plot(
                 qs,
-                iqtaus[i] / 512 ** 2,
+                self.iqtaus[i] / 512 ** 2,
                 "o",
                 color=plt.cm.autumn(i / float(len(times[: self.T_MAX]))),
             )
-            plt.plot(qs, isf_fits[:, i] / 512 ** 2, "-k")
+            plt.plot(qs, self.isf_fits[:, i] / 512 ** 2, "-k")
 
         plt.xscale("log")
         plt.yscale("log")
@@ -387,35 +390,38 @@ class DDM:
         for i, iq in enumerate(delta_t_qs):
             plt.plot(
                 times[: self.T_MAX],
-                iqtaus[: self.T_MAX, iq] / 512 ** 2,
+                self.iqtaus[: self.T_MAX, iq] / 512 ** 2,
                 "o",
                 color=plt.cm.autumn(i / 10.0),
             )
-            plt.plot(times[: self.T_MAX], isf_fits[iq] / 512 ** 2, "-k")
+            plt.plot(times[: self.T_MAX], self.isf_fits[iq] / 512 ** 2, "-k")
 
         plt.xscale("log")
         plt.xlabel(r"$\Delta t\,(s)$")
         plt.setp(ax2.get_yticklabels(), visible=False)
 
-        fig.suptitle(
-            "Image Structure Functions for various choices of $q$ as a function of $Δt$"
-        )
+        fig.suptitle("Image Structure Functions for various choices of $q$ as a function of $Δt$")
 
         return fig
 
     def plot_image_structure_functions_tau_c(
         self,
-        last_params: np.ndarray,
-        taus: np.ndarray,
-        tau_range: tuple[int, int],
-        iqtaus: Optional[np.ndarray] = None,
+        tau_range: Optional[tuple[int, int]] = None,
         *,
         num_delta_t_lines: int = 10,
     ) -> Figure:
+        if tau_range is None:
+            self._require_attr("tau_range")
+            tau_range = self.tau_range
+
+        self._require_attr("isf_params")
+        self._require_attr("taus")
+        self._require_attr("iqtaus")
+
         fig = plt.figure(figsize=(20, 8))
 
-        times = self.taus_to_times(taus)
-        qs = self.iqtaus_to_qs(iqtaus)
+        times = self.taus_to_times(self.taus)
+        qs = self.iqtaus_to_qs(self.iqtaus)
 
         delta_t_qs = self._calculate_delta_t_qs(
             tau_range=tau_range, num_delta_t_lines=num_delta_t_lines
@@ -426,13 +432,13 @@ class DDM:
             plt.plot(
                 times[: self.T_MAX],
                 1
-                - (iqtaus[: self.T_MAX, iq] - last_params[iq, 1]) / last_params[iq, 0],
+                - (self.iqtaus[: self.T_MAX, iq] - self.isf_params[iq, 1]) / self.isf_params[iq, 0],
                 "o",
                 color=plt.cm.autumn(i / 10.0),
             )
             plt.plot(
                 times[: self.T_MAX],
-                np.exp(-times[: self.T_MAX] / last_params[iq, 2]),
+                np.exp(-times[: self.T_MAX] / self.isf_params[iq, 2]),
                 "-k",
             )
 
@@ -445,7 +451,7 @@ class DDM:
             plt.plot(
                 qs[iq] ** 2 * times[: self.T_MAX],
                 1
-                - (iqtaus[: self.T_MAX, iq] - last_params[iq, 1]) / last_params[iq, 0],
+                - (self.iqtaus[: self.T_MAX, iq] - self.isf_params[iq, 1]) / self.isf_params[iq, 0],
                 "o",
                 color=plt.cm.autumn(i / 10.0),
             )
@@ -459,14 +465,19 @@ class DDM:
 
     def plot_image_function_params_q(
         self,
-        last_params: np.ndarray,
-        taus: np.ndarray,
-        tau_range: tuple[int, int],
-        iqtaus: Optional[np.ndarray] = None,
+        tau_range: Optional[tuple[int, int]] = None,
     ) -> Figure:
-        qs = self.iqtaus_to_qs(iqtaus)
+        if tau_range is None:
+            self._require_attr("tau_range")
+            tau_range = self.tau_range
 
-        plt.plot(qs, last_params[:, 2], "o")
+        self._require_attr("isf_params")
+        self._require_attr("taus")
+        self._require_attr("iqtaus")
+
+        qs = self.iqtaus_to_qs(self.iqtaus)
+
+        plt.plot(qs, self.isf_params[:, 2], "o")
 
         plt.xscale("log")
         plt.yscale("log")
@@ -481,7 +492,7 @@ class DDM:
                 [-1.0],
                 args=(
                     qs[tau_range[0] : tau_range[1]],
-                    last_params[tau_range[0] : tau_range[1], 2],
+                    self.isf_params[tau_range[0] : tau_range[1], 2],
                 ),
             )[0][0]
         )
@@ -493,17 +504,20 @@ class DDM:
 
     def find_diffusion_coefficient_and_tau_range(
         self,
-        tau_cs: np.ndarray,
-        iqtaus: Optional[np.ndarray] = None,
         fit_fraction: float = 0.75,
         fit_fraction_minimum: float = 0.05,
         fit_fraction_step: float = 0.02,
         minimal_r_squared: float = 0.98,
         reset_interval: int = 3,
     ):
+        self._require_attr("isf_params")
+        self._require_attr("iqtaus")
+
+        tau_cs = self.isf_params[:, 2]
+
         fig = plt.figure()
 
-        qs = self.iqtaus_to_qs(iqtaus)
+        qs = self.iqtaus_to_qs(self.iqtaus)
 
         log_qs = np.log(qs)
         log_tau_cs = np.log(tau_cs)
@@ -589,5 +603,8 @@ class DDM:
 
         plt.xscale("log")
         plt.yscale("log")
+
+        self.regression_results = return_result
+        self.tau_range = return_result["tau_range"]
 
         return return_result
