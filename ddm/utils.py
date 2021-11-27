@@ -15,6 +15,7 @@ def log_spaced(max_num: int, points_per_decate: int = 15) -> np.ndarray:
         ).astype(int)
     )
 
+
 def get_centre_matrix(big_matrix: np.ndarray, small_matrix_shape: tuple[int, int]) -> np.ndarray:
     assert big_matrix.ndim == 2
 

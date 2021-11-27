@@ -1,13 +1,16 @@
 from __future__ import annotations
-from typing import Optional, Union
-from PIL import Image
-import numpy as np
+
 from pathlib import Path
+from typing import Optional, Union
+
+import numpy as np
+
+from PIL import Image
 
 from ddm.utils import get_centre_matrix
 
-
 Frame = np.ndarray
+
 
 class Framestack:
     def __init__(self, frame_paths: list[Path]):
@@ -63,4 +66,3 @@ class Framestack:
             self.preload()
 
         return np.stack(self.frame_cache)
-
