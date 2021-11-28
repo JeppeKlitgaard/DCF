@@ -16,8 +16,7 @@ class Framestack:
     def __init__(self, frame_paths: list[Path]):
         self.frame_paths = frame_paths
 
-        self.frame_cache: list[Union[None, Frame]]
-        self.delete_cache()  # Same as resetting
+        self.frame_cache: list[Union[None, Frame]] = [None] * len(self.frame_paths)
 
         self.preloaded: bool = False
         self.crop_target: Optional[tuple[int, int]] = None
@@ -25,8 +24,17 @@ class Framestack:
     def crop(self, new_shape: tuple[int, int]) -> None:
         self.crop_target = new_shape
 
+    def compress(self) -> None:
+        """
+        Call after having done crop.
+        """
+        for i, frame in enumerate(self.frame_cache):
+            self.frame_cache[i] = frame
+
     def preload(self) -> None:
-        list(self)
+        for frame in self:
+            pass
+
         self.preloaded = True
 
     @classmethod

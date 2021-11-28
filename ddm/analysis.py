@@ -2,18 +2,25 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from re import T
+from typing import Any, Callable, Optional, Sequence
+from lmfit.parameter import Parameters
+import warnings
 
 import numpy as np
+from numpy.lib.function_base import disp
 import scipy.fft
 import scipy.optimize
 import statsmodels.api as sm
+import lmfit
 from matplotlib import pyplot as plt
 from matplotlib.figure import Figure
 from statsmodels.regression.rolling import RollingOLS
 
 from joblib import Parallel, delayed
-from numba import njit, objmode
+from numba import njit, objmode, prange
+from numba.typed import Dict
+from numba.core import types
 
 from tqdm.auto import tqdm
 
@@ -250,13 +257,107 @@ class DDM:
         iqtaus = ddm(self.stack, taus, max_couples=max_couples, progress_bar=progress_bar)
 
         self.taus = taus
+
         self.iqtaus = iqtaus
 
         return iqtaus
 
     # Post analyse tools
+
     @staticmethod
-    def _log_ddm(parameters: Sequence[Any], taus: Sequence[float]) -> np.ndarray:
+    def _isf_polydisperse(
+        parameters: Sequence[Any], taus: Sequence[float], dispersity_order: int
+    ) -> Callable:
+        r"""
+        Args:
+            dispersity_order: 1 is monodisperse, 2 is bidisperse, etc
+            ...
+
+        $$
+        I(q, τ) = A(q) * \qty[1 - f(q, τ)] + B(q)
+        $$
+
+        Where, for Brownian Motion in monodisperse solutions:
+        $$
+        f(q, τ) = \exp{\frac{-τ}{τ_c(q)}}
+        $$
+
+        For higher order dispersity solutions f(q, τ) is just sum of $n$ f(q, τ's)
+
+        I.e. second order:
+        $$
+        f(q, τ) = α_1 * \exp{\frac{-τ}{τ_1(q)}} + α_2 * \exp{\frac{-τ}{τ_2(q)}}
+        $$
+
+        $$
+        And Σα_i = 1
+        $$
+
+        α's are then proportional to the relative amplitude of the signal produced by
+        each particle.
+
+        We fit one Fourier Mode at a time.
+
+        Our parameters are:
+        [0]: A
+        [1]: B
+        [2]: tau_i's
+
+        """
+        print(f"Dispersity order: {dispersity_order}")
+
+        print("taus:")
+        print(taus)
+
+        print("Parameters")
+        print(parameters)
+        A = parameters[0]
+        B = parameters[1]
+
+        # Equations for constraint on alphas
+        alphas = parameters[2 : 2 + dispersity_order]
+        print("Alphas")
+        print(alphas)
+
+        tau_cs = parameters[2 + dispersity_order : 2 + dispersity_order + 1 + dispersity_order]
+        print("Tau CS")
+        print(tau_cs)
+
+        fs_inners = (-np.tile(taus, (2, 1)).T / tau_cs).T
+        print("fs_inners")
+        print(fs_inners)
+
+        fs = np.exp(fs_inners)
+        print("fs")
+        print(fs)
+
+        # fs = alphas * np.exp(-taus / tau_cs)
+
+        # f = np.sum(alphas * np.exp(-taus / tau_cs))
+
+        I = A * (1 - fs) + B
+
+        print("I")
+        print(I)
+
+        # Compute alphas constraint
+        for i in range(len(alphas)):
+            alpha_constraints = 1 - np.sum(np.delete(alphas, i))
+
+        print(alpha_constraints)
+
+        return I
+
+    @staticmethod
+    def _isf_fitter_poly(
+        parameters: Sequence[Any], taus: Sequence[float], dispersity_order: int, log_iqtau: Any
+    ) -> Any:
+        x = np.log(DDM._isf_polydisperse(parameters, taus, dispersity_order)) - log_iqtau
+
+        return x
+
+    @staticmethod
+    def _log_isf_monodisperse(parameters: Sequence[Any], taus: Sequence[float]) -> np.ndarray:
         r"""
         $$
         I(q, τ) = A(q) * \qty[1 - f(q, τ)] + B(q)
@@ -280,16 +381,400 @@ class DDM:
         tau_c = parameters[2]
 
         f = np.exp(-taus / tau_c)
+        # print(f)
 
         I = A * (1 - f) + B
+        # print(I)
 
         return np.log(I)
 
     @staticmethod
     def _isf_fitter(parameters: Sequence[Any], taus: Sequence[float], log_iqtau: Any) -> Any:
-        x = DDM._log_ddm(parameters, taus) - log_iqtau
+        x = DDM._log_isf_monodisperse(parameters, taus) - log_iqtau
 
         return x
+
+    def fit_image_structure_functions_polydisperse(
+        self, dispersity_order: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        self._require_attr("iqtaus")
+        self._require_attr("taus")
+
+        nqs = self.iqtaus.shape[-1]
+        times = self.taus_to_times(self.taus)
+
+        params = np.zeros([nqs, 2, dispersity_order, dispersity_order])  # 2 + 2n params
+        fitting_matrix = np.zeros(self.iqtaus[: self.T_MAX].T.shape)
+
+        for iq, iqtau in enumerate(self.iqtaus[: self.T_MAX].T):
+            initial_guess = np.array(
+                [
+                    [iqtau.ptp(), iqtau.min()],
+                    [1.0 / dispersity_order] * dispersity_order,
+                    [1] * dispersity_order,
+                ]
+            ).flatten()
+
+            print("Initial guess:")
+            print(initial_guess)
+
+            print("Iqtau")
+            print(iqtau)
+
+            params[iq] = scipy.optimize.leastsq(
+                self._isf_fitter_poly,
+                initial_guess,
+                args=(times[: self.T_MAX], dispersity_order, np.log(iqtau)),
+            )[0]
+
+            fitting_matrix[iq] = np.exp(self._log_ddm(params[iq], times[: self.T_MAX]))
+
+        self.isf_fits = fitting_matrix
+        self.isf_params = params
+
+        # Return last params for inspection
+        return (fitting_matrix, params)
+
+    def fit_image_structure_functions_lmfit(
+        self, dispersity_order: int,
+        method_sequence: Optional[list[str]] = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        # self.T_MAX = 0
+        t_max = self.T_MAX
+
+        if not method_sequence:
+            method_sequence = ["leastsq"]
+
+        self._require_attr("iqtaus")
+        self._require_attr("taus")
+
+        times = self.taus_to_times(self.taus)
+
+        # @njit
+        # def get_idx_range(var_type, i, j) -> tuple[int, int]:
+        # Packing order:
+        # Where j runs from 0 -> J
+        # Where i runs from 0 -> I
+        # A_{0-J}
+        # B_{0-J}
+        # tau_c_0_{0-J}
+        # alpha_{0-I}_{0-J}
+
+        # @njit(parallel=True)
+
+        def fitter2(
+            a_array: np.ndarray,
+            b_array: np.ndarray,
+            tau_c_0_array: np.ndarray,
+            alpha_array: np.ndarray,
+            beta_array: np.ndarray,
+            times: np.ndarray,
+        ):
+            F = intermediate_scattering_function2(
+                tau_c_0_array, alpha_array, beta_array, times
+            )
+
+            # I = A * (1 - F) + B
+            # y1 =  1 - F
+            y1 = (1 - F)
+
+            # y2 = A * (1 - F)
+            y2 = np.einsum("j,jk->jk",a_array, y1)
+
+            # I = A * (1 - F) + B
+            I = y2 + b_array[:, None]
+
+            return I
+
+        def intermediate_scattering_function2(
+            tau_c_0_array: np.ndarray,
+            alpha_array: np.ndarray,
+            beta_array: np.ndarray,
+            times: np.ndarray,
+        ):
+            r"""
+            This is a single $f_i(q, t) = α_i * \exp(-\frac{t}{{γ_i ⋅ τ_ci})
+            """
+            # α * exp(-t/(β * τ_c))
+            # x1 = β * τ_c
+            x1 = tau_c_0_array * beta_array[:, np.newaxis]
+
+            # x2 = exp(-t/(β * τ_c))
+            x2 = np.exp(-times / x1[:, :, np.newaxis])
+
+            # x3 = A * exp(-t(β * τ_c))
+            x3 = np.einsum("ji,ijt->ijt", alpha_array, x2)
+
+
+            # sum over i's
+            F = np.sum(x3, 0)
+
+            return F
+
+        def objective2(
+            times: np.ndarray,
+            a_array: np.ndarray,
+            b_array: np.ndarray,
+            tau_c_0_array: np.ndarray,
+            alpha_array: np.ndarray,
+            beta_array: np.ndarray,
+            dispersity_order: int,
+            iqtaus,
+            t_max,
+        ):
+            residuals = 0.0 * iqtaus[:t_max].T
+
+            for j, iqtau in enumerate(iqtaus[:t_max].T):
+                # j is the idx of the q we are using
+
+                experimental_data = iqtau.T
+                log_experimental_data = np.log(experimental_data)
+
+                guess = fitter2(
+                    a_array,
+                    b_array,
+                    tau_c_0_array,
+                    alpha_array,
+                    beta_array,
+                    times[:t_max],
+                    dispersity_order,
+                )
+                log_guess = np.log(guess)
+
+                residuals[j, :] = log_experimental_data - log_guess
+                # residuals[j, :] = guess - experimental_data
+
+            # print(experimental_data)
+            # print(guess)
+            return residuals.T.flatten()
+
+        def fitter(
+            params: Parameters,
+            times: np.ndarray,
+            j: int,
+            dispersity_order: int,
+        ):
+
+            A = params[f"A_{j}"]
+            B = params[f"B_{j}"]
+
+            F = np.zeros(times.shape)
+
+            for i in prange(dispersity_order):
+                F += intermediate_scattering_function(params, times, j, i)
+
+            I = A * (1 - F) + B
+
+            return I
+
+        # @njit
+        def intermediate_scattering_function(params: Parameters, times: np.ndarray, j: int, i: int):
+            r"""
+            This is a single $f_i(q, t) = α_i * \exp(-\frac{t}{{γ_i ⋅ τ_ci})
+            """
+            tau_c_0 = params[f"tau_c_{j}_0"]
+
+            alpha_i = params[f"alpha_{j}_{i}"]
+            beta_i = params[f"beta_{i}"]
+
+            f_i = alpha_i * np.exp(-times / (beta_i * tau_c_0))
+
+            return f_i
+
+        # @njit(parallel=True)
+        def objective(params: Parameters, times, dispersity_order, iqtaus, t_max):
+            residuals = 0.0 * iqtaus[:t_max].T
+
+            for j, iqtau in enumerate(iqtaus[:t_max].T):
+                # j is the idx of the q we are using
+
+                experimental_data = iqtau.T
+                log_experimental_data = np.log(experimental_data)
+
+                guess = fitter(params, times[:t_max], j, dispersity_order)
+                log_guess = np.log(guess)
+
+                residuals[j, :] = log_experimental_data - log_guess
+                # residuals[j, :] = guess - experimental_data
+
+            # print(experimental_data)
+            # print(guess)
+            return residuals.T.flatten()
+
+        # def objective_flat(params: np, times, dispersity_order, iqtaus, t_max):
+        #     residuals = 0.0 * iqtaus[:t_max].T
+
+        #     for j, iqtau in enumerate(iqtaus[:t_max].T):
+        #         # j is the idx of the q we are using
+
+        #         experimental_data = iqtau.T
+        #         log_experimental_data = np.log(experimental_data)
+
+        #         guess = fitter(params, times[:t_max], j, dispersity_order)
+        #         log_guess = np.log(guess)
+
+        #         residuals[j, :] = log_experimental_data - log_guess
+                # residuals[j, :] = guess - experimental_data
+
+            # print(experimental_data)
+            # print(guess)
+            return residuals.T.flatten()
+
+        def objective_wrapper(params: Parameters, raw_iqtaus, times, dispersity_order):
+            t_max = -6
+            iqtaus = raw_iqtaus[:t_max]
+
+            params_flat_arr = np.array(list(params.valuesdict().values()))
+            # print(params_flat_arr)
+
+            nqs = iqtaus.shape[-1]
+
+            idx = 0
+
+            size = dispersity_order
+            beta_array = params_flat_arr[idx:idx + size]
+            idx += size
+
+            size = nqs
+            a_array = params_flat_arr[idx:idx + size]
+            idx += size
+
+            size = nqs
+            b_array = params_flat_arr[idx:idx + size]
+            idx += size
+
+            size = nqs
+            tau_c_0_array = params_flat_arr[idx:idx + size]
+            idx += size
+
+            size = nqs * dispersity_order
+            alpha_array = params_flat_arr[idx:idx + size]
+            alpha_array = alpha_array.reshape(nqs, dispersity_order)
+            idx += size
+
+            guess = fitter2(
+                a_array,
+                b_array,
+                tau_c_0_array,
+                alpha_array,
+                beta_array,
+                times[:t_max],
+            )
+
+            log_guess = np.log(guess)
+            log_experiment = np.log(iqtaus.T)
+
+            residuals = log_experiment - log_guess
+
+            return residuals.ravel()
+
+
+        fit_params = lmfit.Parameters()
+
+        # NOTE: ORDER MATTERS FOR UNRAVELING!
+        # Must come in order:
+        # betas
+        # A's
+
+        ### beta's
+        # Make one beta per dispersity order
+        # with first beta constrained to one
+        for i in range(dispersity_order):
+            # WLOG first tau_c_j_0 can be largest tau due to commutative property
+            fit_params.add(f"beta_{i}", value = 0.5 ** i, min=0.0, max=1.0)
+
+        fit_params["beta_0"].expr = "1"
+
+        ### A's
+        for j, iqtau in enumerate(self.iqtaus[:t_max].T):
+            # A, optical transfer
+            fit_params.add(f"A_{j}", value=iqtau.ptp(), min=0.0)
+
+        ### B's
+        for j, iqtau in enumerate(self.iqtaus[:t_max].T):
+            # B, noise
+            fit_params.add(f"B_{j}", value=iqtau.min(), min=0.0)
+
+        ### tau_c_0's
+        for j, iqtau in enumerate(self.iqtaus[:t_max].T):
+            fit_params.add(f"tau_c_{j}_0", value=1.0, min=0.0, max=100.0)
+
+
+        ### Alphas
+        for j, iqtau in enumerate(self.iqtaus[:t_max].T):
+            # j is the idx of the q we are using
+            for i in range(dispersity_order):
+                # i is the idx of the dispersity
+                for i in range(dispersity_order):
+                    fit_params.add(
+                        f"alpha_{j}_{i}",
+                        value=1.0 / dispersity_order,
+                        min=0.0,
+                        max=1.0,
+                    )
+
+                other_alphas = [f"alpha_{j}_{i}" for i in range(dispersity_order) if i != 0]
+                fit_params[f"alpha_{j}_0"].expr = f"1-{'-'.join(['0', *other_alphas])}"
+
+
+
+        # isf_model = lmfit.Model(objective2)
+        # model_params = isf_model.make_params()
+
+        # isf_model.fit()
+
+        # print(f'independent variables: {isf_model.independent_vars}')
+        # print(isf_model.param_names)
+        # print(model_params)
+
+        # fit_params.pretty_print()
+
+        # try:
+        # array_fit = lmfit.minimize(
+        #     objective_wrapper,
+        #     fit_params,
+        #     method="leastsq",
+        #     args=(self.iqtaus, times, dispersity_order),
+        #     max_nfev=10000
+        # )
+
+        # return array_fit
+        # except:
+            # pass
+        # return
+
+
+        for k, method in enumerate(method_sequence):
+            print(f"Doing fit {k+1}/{len(method_sequence)} using method `{method}`...")
+
+            fit = lmfit.minimize(
+                objective,
+                fit_params,
+                method=method,
+                nan_policy="propagate",
+                args=(times, dispersity_order, self.iqtaus, t_max),
+                max_nfev=10000
+            )
+
+            fit_params = fit.params
+
+        print("Done.")
+        return fit
+
+        # method2 = "leastsq"
+        # print(f"Doing another fit based on result from last fit using {method2}")
+        # # Try Least-squares using params found by Nelder-Mead
+        # fit2 = lmfit.minimize(
+        #     objective,
+        #     fit1.params,
+        #     method=method2,
+        #     nan_policy="propagate",
+        #     args=(times, dispersity_order, self.iqtaus, t_max),
+        # )
+
+        fit2 = fit1
+
+        return fit2
 
     def fit_image_structure_functions(self) -> tuple[np.ndarray, np.ndarray]:
         self._require_attr("iqtaus")
@@ -308,7 +793,7 @@ class DDM:
                 args=(times[: self.T_MAX], np.log(iqtau)),
             )[0]
 
-            fitting_matrix[iq] = np.exp(self._log_ddm(params[iq], times[: self.T_MAX]))
+            fitting_matrix[iq] = np.exp(self._log_isf_monodisperse(params[iq], times[: self.T_MAX]))
 
         self.isf_fits = fitting_matrix
         self.isf_params = params
