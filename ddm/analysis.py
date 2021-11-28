@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional, Sequence
@@ -24,8 +25,6 @@ from tqdm.auto import tqdm
 from ddm.image.frame import Framestack
 from ddm.utils import log_spaced
 
-import re
-
 CPU_COUNT = os.cpu_count()
 
 # Most of this code is lifted shamelessly from https://github.com/MathieuLeocmach/DDM
@@ -37,7 +36,9 @@ class MinimizingResult:
     param_df: pd.DataFrame
     dispersity_order: int
     iqtaus: np.ndarray
+    fitted_iqtaus: np.ndarray
     taus: np.ndarray
+    times: np.ndarray
 
     def plot_image_structure_function_params(self) -> Figure:
         fig = plt.figure()
@@ -149,7 +150,9 @@ class MinimizingResult:
             param_df=self.param_df,
             dispersity_order=self.dispersity_order,
             iqtaus=self.iqtaus,
+            fitted_iqtaus=self.fitted_iqtaus,
             taus=self.taus,
+            times=self.times,
             dispersity_mode_fits=dispersity_mode_fits,
         )
 
@@ -174,6 +177,14 @@ class DispersityModeFitResult:
 class FitResult(MinimizingResult):
     dispersity_mode_fits: list[DispersityModeFitResult]
 
+    @staticmethod
+    def _calculate_delta_t_qs(tau_range: tuple[int, int], num_delta_t_lines: int) -> np.ndarray:
+        delta_t_qs = np.logspace(
+            np.log10(tau_range[0]), np.log10(tau_range[1]), num_delta_t_lines, base=10
+        ).astype(int)
+
+        return delta_t_qs
+
     def plot_diffusion_coeff_fit(self) -> Figure:
         fig = plt.figure()
         fig.set_size_inches(20, 10)
@@ -195,6 +206,122 @@ class FitResult(MinimizingResult):
 
             plt.xscale("log")
             plt.yscale("log")
+
+        return fig
+
+    def plot_image_structure_functions(
+        self,
+        dispersity_mode: int = 0,
+        *,
+        q_interval: int = 5,
+        num_delta_t_lines: int = 10,
+    ) -> Figure:
+
+        times = self.times
+        iqtaus = self.iqtaus
+        qs = self.param_df["q"]
+
+        fig = plt.figure()
+        fig.set_size_inches(20, 8)
+
+        # Plot ISF for various $q$ as a function of time deltas
+        ax1 = plt.subplot(1, 2, 1)
+        for i in range(0, len(times), q_interval):
+            plt.plot(
+                qs,
+                iqtaus[i] / 512 ** 2,
+                "o",
+                color=plt.cm.autumn(i / float(len(times))),
+            )
+            plt.plot(qs, self.fitted_iqtaus[:, i] / 512 ** 2, "-k")
+
+        plt.xscale("log")
+        plt.yscale("log")
+        plt.ylabel(r"$\mathcal{I}$")
+        plt.xlabel(r"$q\,(\mu m^{-1})$")
+
+        ax2 = plt.subplot(1, 2, 2, sharey=ax1)
+
+        delta_t_qs = self._calculate_delta_t_qs(
+            self.dispersity_mode_fits[dispersity_mode].tau_range,
+            num_delta_t_lines=num_delta_t_lines,
+        )
+
+        for i, iq in enumerate(delta_t_qs):
+            plt.plot(
+                times,
+                iqtaus[:, iq] / 512 ** 2,
+                "o",
+                color=plt.cm.autumn(i / 10.0),
+            )
+            plt.plot(times, self.fitted_iqtaus[iq] / 512 ** 2, "-k")
+
+        plt.xscale("log")
+        plt.xlabel(r"$\Delta t\,(s)$")
+        plt.setp(ax2.get_yticklabels(), visible=False)
+
+        fig.suptitle(
+            f"Image Structure Functions for various choices of $q$ as a function of $Δt$. Dispersity mode: {dispersity_mode}"
+        )
+
+        return fig
+
+    def plot_image_structure_functions_tau_c(
+        self,
+        dispersity_mode: int = 0,
+        *,
+        num_delta_t_lines: int = 10,
+    ) -> Figure:
+        # TODO: these need to be patched to be intermediate scattering functions
+        # when dispersity_mode != 0
+
+        tau_range = self.dispersity_mode_fits[dispersity_mode].tau_range
+
+        as_ = self.param_df["A"]
+        bs = self.param_df["B"]
+        qs = self.param_df["q"]
+        times = self.times
+        iqtaus = self.iqtaus
+        tau_cs = self.param_df[f"tau_c_{dispersity_mode}"]
+
+        fig = plt.figure(figsize=(20, 8))
+
+        delta_t_qs = self._calculate_delta_t_qs(
+            tau_range=tau_range, num_delta_t_lines=num_delta_t_lines
+        )
+
+        ax1 = plt.subplot(1, 2, 1)
+        print(iqtaus.shape)
+        for i, iq in enumerate(delta_t_qs):
+            plt.plot(
+                times,
+                1 - (iqtaus[:, iq] - bs[iq]) / as_[iq],
+                "o",
+                color=plt.cm.autumn(i / 10.0),
+            )
+            plt.plot(
+                times,
+                np.exp(-times / tau_cs[iq]),
+                "-k",
+            )
+
+        plt.xscale("log")
+        plt.ylabel(r"$f(q,\Delta t)$")
+        plt.xlabel(r"$\Delta t\,(s)$")
+
+        ax2 = plt.subplot(1, 2, 2, sharey=ax1)
+        for i, iq in enumerate(delta_t_qs):
+            plt.plot(
+                qs[iq] ** 2 * times,
+                1 - (self.iqtaus[:, iq] - bs[iq]) / as_[iq],
+                "o",
+                color=plt.cm.autumn(i / 10.0),
+            )
+
+        plt.xscale("log")
+        plt.xlabel(r"$q^2\Delta t\,(s/\mu m^2)$")
+        plt.setp(ax2.get_yticklabels(), visible=False)
+        plt.ylim(-0.1, 1.1)
 
         return fig
 
@@ -536,9 +663,9 @@ class DDM:
         return I
 
     @staticmethod
-    def _array_objective(
+    def _array_image_structure_function_wrapper(
         params: Parameters, iqtaus: np.ndarray, times: np.ndarray, dispersity_order: int
-    ) -> np.ndarray:
+    ):
         params_flat_arr = np.array(list(params.valuesdict().values()))
 
         nqs = iqtaus.shape[-1]
@@ -574,6 +701,14 @@ class DDM:
             beta_array,
             times,
         )
+
+        return guess
+
+    @staticmethod
+    def _array_objective(
+        params: Parameters, iqtaus: np.ndarray, times: np.ndarray, dispersity_order: int
+    ) -> np.ndarray:
+        guess = DDM._array_image_structure_function_wrapper(params, iqtaus, times, dispersity_order)
 
         log_guess = np.log(guess)
         log_experiment = np.log(iqtaus.T)
@@ -690,6 +825,7 @@ class DDM:
 
         if objective_method == "loop":
             objective = self._loop_objective
+
         elif objective_method == "array":
             objective = self._array_objective
         else:
@@ -709,6 +845,10 @@ class DDM:
 
             fit_params = fit.params
 
+        fitted_iqtaus = self._array_image_structure_function_wrapper(
+            fit_params, iqtaus, times, dispersity_order
+        )
+
         df = self._minimizer_result_to_df(fit)
         df["q"] = self.iqtaus_to_qs(iqtaus)
 
@@ -719,7 +859,9 @@ class DDM:
             param_df=df,
             dispersity_order=dispersity_order,
             iqtaus=iqtaus,
+            fitted_iqtaus=fitted_iqtaus,
             taus=taus,
+            times=times,
         )
 
         return result
@@ -787,278 +929,3 @@ class DDM:
 
         # Return last params for inspection
         return (fitting_matrix, params)
-
-    @staticmethod
-    def _calculate_delta_t_qs(tau_range: tuple[int, int], num_delta_t_lines: int) -> np.ndarray:
-        delta_t_qs = np.logspace(
-            np.log10(tau_range[0]), np.log10(tau_range[1]), num_delta_t_lines, base=10
-        ).astype(int)
-
-        return delta_t_qs
-
-    def plot_image_structure_functions(
-        self,
-        tau_range: Optional[tuple[int, int]] = None,
-        *,
-        q_interval: int = 5,
-        num_delta_t_lines: int = 10,
-    ) -> Figure:
-        if tau_range is None:
-            self._require_attr("tau_range")
-            tau_range = self.tau_range
-
-        self._require_attr("iqtaus")
-        self._require_attr("taus")
-        self._require_attr("isf_fits")
-
-        times = self.taus_to_times(self.taus)
-        qs = self.iqtaus_to_qs(self.iqtaus)
-
-        fig = plt.figure()
-        fig.set_size_inches(20, 8)
-
-        # Plot ISF for various $q$ as a function of time deltas
-        ax1 = plt.subplot(1, 2, 1)
-        for i in range(0, len(times[: self.T_MAX]), q_interval):
-            plt.plot(
-                qs,
-                self.iqtaus[i] / 512 ** 2,
-                "o",
-                color=plt.cm.autumn(i / float(len(times[: self.T_MAX]))),
-            )
-            plt.plot(qs, self.isf_fits[:, i] / 512 ** 2, "-k")
-
-        plt.xscale("log")
-        plt.yscale("log")
-        plt.ylabel(r"$\mathcal{D}$")
-        plt.xlabel(r"$q\,(\mu m^{-1})$")
-
-        ax2 = plt.subplot(1, 2, 2, sharey=ax1)
-
-        delta_t_qs = self._calculate_delta_t_qs(
-            tau_range=tau_range, num_delta_t_lines=num_delta_t_lines
-        )
-
-        for i, iq in enumerate(delta_t_qs):
-            plt.plot(
-                times[: self.T_MAX],
-                self.iqtaus[: self.T_MAX, iq] / 512 ** 2,
-                "o",
-                color=plt.cm.autumn(i / 10.0),
-            )
-            plt.plot(times[: self.T_MAX], self.isf_fits[iq] / 512 ** 2, "-k")
-
-        plt.xscale("log")
-        plt.xlabel(r"$\Delta t\,(s)$")
-        plt.setp(ax2.get_yticklabels(), visible=False)
-
-        fig.suptitle("Image Structure Functions for various choices of $q$ as a function of $Δt$")
-
-        return fig
-
-    def plot_image_structure_functions_tau_c(
-        self,
-        fit_df: pd.DataFrame,
-        tau_range: Optional[tuple[int, int]] = None,
-        *,
-        num_delta_t_lines: int = 10,
-    ) -> Figure:
-        if tau_range is None:
-            self._require_attr("tau_range")
-            tau_range = self.tau_range
-
-        qs = fit_df["q"]
-
-        self._require_attr("isf_params")
-        self._require_attr("taus")
-        self._require_attr("iqtaus")
-
-        fig = plt.figure(figsize=(20, 8))
-
-        times = self.taus_to_times(self.taus)
-
-        delta_t_qs = self._calculate_delta_t_qs(
-            tau_range=tau_range, num_delta_t_lines=num_delta_t_lines
-        )
-
-        ax1 = plt.subplot(1, 2, 1)
-        for i, iq in enumerate(delta_t_qs):
-            plt.plot(
-                times[: self.T_MAX],
-                1
-                - (self.iqtaus[: self.T_MAX, iq] - self.isf_params[iq, 1]) / self.isf_params[iq, 0],
-                "o",
-                color=plt.cm.autumn(i / 10.0),
-            )
-            plt.plot(
-                times[: self.T_MAX],
-                np.exp(-times[: self.T_MAX] / self.isf_params[iq, 2]),
-                "-k",
-            )
-
-        plt.xscale("log")
-        plt.ylabel(r"$f(q,\Delta t)$")
-        plt.xlabel(r"$\Delta t\,(s)$")
-
-        ax2 = plt.subplot(1, 2, 2, sharey=ax1)
-        for i, iq in enumerate(delta_t_qs):
-            plt.plot(
-                qs[iq] ** 2 * times[: self.T_MAX],
-                1
-                - (self.iqtaus[: self.T_MAX, iq] - self.isf_params[iq, 1]) / self.isf_params[iq, 0],
-                "o",
-                color=plt.cm.autumn(i / 10.0),
-            )
-
-        plt.xscale("log")
-        plt.xlabel(r"$q^2\Delta t\,(s/\mu m^2)$")
-        plt.setp(ax2.get_yticklabels(), visible=False)
-        plt.ylim(-0.1, 1.1)
-
-        return fig
-
-    def plot_image_function_params_q(
-        self,
-        tau_range: Optional[tuple[int, int]] = None,
-    ) -> Figure:
-        if tau_range is None:
-            self._require_attr("tau_range")
-            tau_range = self.tau_range
-
-        self._require_attr("isf_params")
-        self._require_attr("taus")
-        self._require_attr("iqtaus")
-
-        qs = self.iqtaus_to_qs(self.iqtaus)
-
-        plt.plot(qs, self.isf_params[:, 2], "o")
-
-        plt.xscale("log")
-        plt.yscale("log")
-
-        plt.xlabel(r"$q\,(\mu m^{-1})$")
-        plt.ylabel(r"$A(q),\, B(q)$")
-
-        plt.axvspan(qs[tau_range[0]], qs[tau_range[1]], color=(0.9, 0.9, 0.9))
-        D = np.exp(
-            -scipy.optimize.leastsq(
-                lambda p, q, td: p[0] - 2 * np.log(q) - np.log(td),
-                [-1.0],
-                args=(
-                    qs[tau_range[0] : tau_range[1]],
-                    self.isf_params[tau_range[0] : tau_range[1], 2],
-                ),
-            )[0][0]
-        )
-
-        plt.plot([0.1, 4], 1 / (D * np.array([0.1, 4]) ** 2), "-r")
-        print("D = {:.02f} µm²/s".format(D))
-
-        return plt
-
-    def find_diffusion_coefficient_and_tau_range(
-        self,
-        fit_fraction: float = 0.75,
-        fit_fraction_minimum: float = 0.05,
-        fit_fraction_step: float = 0.02,
-        minimal_r_squared: float = 0.98,
-        reset_interval: int = 3,
-    ):
-        self._require_attr("isf_params")
-        self._require_attr("iqtaus")
-
-        tau_cs = self.isf_params[:, 2]
-
-        fig = plt.figure()
-
-        qs = self.iqtaus_to_qs(self.iqtaus)
-
-        log_qs = np.log(qs)
-        log_tau_cs = np.log(tau_cs)
-
-        # Loop over decreasing fit fractions until we give up or find a good match
-        past_attempted_fits: list[dict[str, Any]] = []
-        while True:
-            logx = log_qs.copy()
-            logy = log_tau_cs.copy()
-
-            X = logx
-            X = sm.add_constant(X)
-
-            window = np.ceil(len(qs) * fit_fraction).astype(int)
-
-            rolling_ols = RollingOLS(logy, X, window)
-            result = rolling_ols.fit(reset=reset_interval)
-
-            best_rsq = np.nanmax(result.rsquared)
-
-            if best_rsq >= minimal_r_squared:
-                break
-
-            if fit_fraction == fit_fraction_minimum:
-                # Recover best past fit
-                best_attempt = sorted(
-                    past_attempted_fits, key=lambda fit: fit["best_rsq"], reverse=True
-                )[0]
-
-                fit_fraction = best_attempt["fit_fraction"]
-                window = best_attempt["window"]
-                result = best_attempt["result"]
-                best_rsq = best_attempt["best_rsq"]
-
-                break
-
-            # Save attempted fit
-            past_attempted_fits.append(
-                {
-                    "fit_fraction": fit_fraction,
-                    "window": window,
-                    "result": result,
-                    "best_rsq": best_rsq,
-                }
-            )
-
-            fit_fraction = max(fit_fraction - fit_fraction_step, fit_fraction_minimum)
-
-        idx_best_rsq = np.nanargmax(result.rsquared)
-
-        b, a = result.params[idx_best_rsq]
-
-        b_std_dev = result.bse[idx_best_rsq][0]
-        a_std_dev = result.bse[idx_best_rsq][1]
-
-        fitted_y = a * log_qs + b
-
-        iqmin = idx_best_rsq - window
-        iqmax = idx_best_rsq
-
-        diff_coeff = np.exp(-b)
-
-        return_result = {
-            "fit_fraction": fit_fraction,
-            "window": window,
-            "r_squared": best_rsq,
-            "b": b,
-            "b_std_dev": b_std_dev,
-            "a": a,
-            "a_std_dev": a_std_dev,
-            "diffusion_coefficient": diff_coeff,
-            "idx_best_rsq": idx_best_rsq,
-            "tau_range": [iqmin, iqmax],
-            "figure": fig,
-        }
-
-        fig = plt.figure()
-        fig.set_size_inches(20, 10)
-
-        plt.plot(qs, tau_cs, "o")
-        plt.plot(qs, np.exp(fitted_y))
-        plt.axvspan(qs[iqmin], qs[iqmax], color=(0.9, 0.9, 0.9))
-
-        plt.xscale("log")
-        plt.yscale("log")
-
-        self.regression_results = return_result
-        self.tau_range = return_result["tau_range"]
-
-        return return_result
