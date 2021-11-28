@@ -4,6 +4,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from time import time
 from typing import Any, Literal, Optional, Sequence
 
 import numpy as np
@@ -18,11 +19,18 @@ from lmfit.minimizer import MinimizerResult
 from lmfit.parameter import Parameters
 from matplotlib import pyplot as plt
 from matplotlib.figure import Figure
-from numba import njit, objmode
+from numba import jit, njit, objmode, prange
 from statsmodels.regression.rolling import RollingOLS
 from tqdm.auto import tqdm
 
+from ddm.eq_utils import diameter_calculator
 from ddm.image.frame import Framestack
+from ddm.isf import (
+    array_image_structure_function_wrapper,
+    array_intermediate_scattering_function,
+    array_objective,
+    wrap_parameters,
+)
 from ddm.utils import log_spaced
 
 CPU_COUNT = os.cpu_count()
@@ -36,24 +44,35 @@ class MinimizingResult:
     param_df: pd.DataFrame
     dispersity_order: int
     iqtaus: np.ndarray
-    fitted_iqtaus: np.ndarray
     taus: np.ndarray
     times: np.ndarray
+    framerate: float
+    micrometre_per_pixel: float
+    temperature: float
+    viscosity: float
 
     def plot_image_structure_function_params(self) -> Figure:
-        fig = plt.figure()
+        fig, ax1 = plt.subplots()
         fig.set_size_inches(10, 10)
 
-        plt.plot(self.param_df["q"], self.param_df["A"], "o", label="A")
-        plt.plot(self.param_df["q"], self.param_df["B"], "o", label="B")
+        ax1.plot(self.param_df["q"], self.param_df["A"], "o", label="A", color=plt.cm.winter(0.0))
+        ax1.plot(self.param_df["q"], self.param_df["B"], "o", label="B", color=plt.cm.winter(1.0))
+        ax1.set_yscale("log")
+        ax1.set_ylabel(r"$A(q),\, B(q)$")
 
+
+        ax2 = ax1.twinx()
+        for i in range(self.dispersity_order):
+            ax2.plot(self.param_df["q"], self.param_df[f"alpha_{i}"], "+", label=fr"$\alpha_{i}$", color=plt.cm.autumn(i / self.dispersity_order))
+
+        ax2_ylabel = r",\, ".join(fr"\alpha_{i}(q)" for i in range(self.dispersity_order) )
+        ax2.set_ylabel(f"${ax2_ylabel}$")
+
+        [ax.set_xlabel(r"$q\,(\mu m^{-1})$") for ax in [ax1, ax2]]
         plt.xscale("log")
-        plt.yscale("log")
 
-        plt.legend()
+        fig.legend()
 
-        plt.xlabel(r"$q\,(\mu m^{-1})$")
-        plt.ylabel(r"$A(q),\, B(q)$")
 
         return fig
 
@@ -89,7 +108,10 @@ class MinimizingResult:
                     rolling_ols = RollingOLS(logy, X, window)
                     result = rolling_ols.fit(reset=reset_interval)
 
-                best_rsq = np.nanmax(result.rsquared)
+                signed_rsquared = result.rsquared * -np.sign(result.params.iloc[:, 1])
+
+                best_rsq = np.nanmax(signed_rsquared)
+                idx_best_rsq = np.nanargmax(signed_rsquared)
 
                 if best_rsq >= minimal_r_squared:
                     break
@@ -118,8 +140,6 @@ class MinimizingResult:
                 )
 
                 fit_fraction = max(fit_fraction - fit_fraction_step, fit_fraction_minimum)
-
-            idx_best_rsq = np.nanargmax(result.rsquared)
 
             b, a = result.params.iloc[idx_best_rsq]
 
@@ -150,9 +170,12 @@ class MinimizingResult:
             param_df=self.param_df,
             dispersity_order=self.dispersity_order,
             iqtaus=self.iqtaus,
-            fitted_iqtaus=self.fitted_iqtaus,
             taus=self.taus,
             times=self.times,
+            framerate=self.framerate,
+            micrometre_per_pixel=self.micrometre_per_pixel,
+            temperature=self.temperature,
+            viscosity=self.viscosity,
             dispersity_mode_fits=dispersity_mode_fits,
         )
 
@@ -204,6 +227,9 @@ class FitResult(MinimizingResult):
             plt.plot(qs, np.exp(fitted_y), label=f"lin. fit of ({i})")
             plt.axvspan(qs[mode_fit.tau_range[0]], qs[mode_fit.tau_range[1]], color=(0.9, 0.9, 0.9))
 
+            plt.ylabel(r"$\tau_c^{(i)}(q)$")
+            plt.xlabel(r"$q\,(\mu m^{-1})$")
+
             plt.xscale("log")
             plt.yscale("log")
 
@@ -221,6 +247,11 @@ class FitResult(MinimizingResult):
         iqtaus = self.iqtaus
         qs = self.param_df["q"]
 
+        # Calculate fitted iqtaus
+        fitted_iqtaus = array_image_structure_function_wrapper(
+            self.minimizer_result.params, iqtaus, times, self.dispersity_order
+        )
+
         fig = plt.figure()
         fig.set_size_inches(20, 8)
 
@@ -233,7 +264,7 @@ class FitResult(MinimizingResult):
                 "o",
                 color=plt.cm.autumn(i / float(len(times))),
             )
-            plt.plot(qs, self.fitted_iqtaus[:, i] / 512 ** 2, "-k")
+            plt.plot(qs, fitted_iqtaus[:, i] / 512 ** 2, "-k")
 
         plt.xscale("log")
         plt.yscale("log")
@@ -254,7 +285,7 @@ class FitResult(MinimizingResult):
                 "o",
                 color=plt.cm.autumn(i / 10.0),
             )
-            plt.plot(times, self.fitted_iqtaus[iq] / 512 ** 2, "-k")
+            plt.plot(times, fitted_iqtaus[iq] / 512 ** 2, "-k")
 
         plt.xscale("log")
         plt.xlabel(r"$\Delta t\,(s)$")
@@ -266,7 +297,7 @@ class FitResult(MinimizingResult):
 
         return fig
 
-    def plot_image_structure_functions_tau_c(
+    def plot_intermediate_scattering_function(
         self,
         dispersity_mode: int = 0,
         *,
@@ -282,7 +313,22 @@ class FitResult(MinimizingResult):
         qs = self.param_df["q"]
         times = self.times
         iqtaus = self.iqtaus
-        tau_cs = self.param_df[f"tau_c_{dispersity_mode}"]
+
+        # Calculate fitted and experimental intermediate scattering functions
+        fitted_iqtaus = array_image_structure_function_wrapper(
+            self.minimizer_result.params, iqtaus, times, self.dispersity_order
+        )
+
+        params_flat_arr = np.array(list(self.minimizer_result.params.valuesdict().values()))
+        a_array, b_array, tau_c_0_array, alpha_array, beta_array = wrap_parameters(
+            params_flat_arr, len(qs), self.dispersity_order
+        )
+
+        fitted_fs = array_intermediate_scattering_function(
+            tau_c_0_array=tau_c_0_array, alpha_array=alpha_array, beta_array=beta_array, times=times
+        )
+
+        experiment_fs = 1 - (fitted_iqtaus - np.array(bs)[:, None]) / np.array(as_)[:, None]
 
         fig = plt.figure(figsize=(20, 8))
 
@@ -291,17 +337,16 @@ class FitResult(MinimizingResult):
         )
 
         ax1 = plt.subplot(1, 2, 1)
-        print(iqtaus.shape)
         for i, iq in enumerate(delta_t_qs):
             plt.plot(
                 times,
-                1 - (iqtaus[:, iq] - bs[iq]) / as_[iq],
+                experiment_fs[iq, :],
                 "o",
                 color=plt.cm.autumn(i / 10.0),
             )
             plt.plot(
                 times,
-                np.exp(-times / tau_cs[iq]),
+                fitted_fs[iq, :],
                 "-k",
             )
 
@@ -313,7 +358,7 @@ class FitResult(MinimizingResult):
         for i, iq in enumerate(delta_t_qs):
             plt.plot(
                 qs[iq] ** 2 * times,
-                1 - (self.iqtaus[:, iq] - bs[iq]) / as_[iq],
+                experiment_fs[iq, :],
                 "o",
                 color=plt.cm.autumn(i / 10.0),
             )
@@ -324,6 +369,28 @@ class FitResult(MinimizingResult):
         plt.ylim(-0.1, 1.1)
 
         return fig
+
+    def get_diffusion_coefficients(self) -> list[float]:
+        diff_coeffs: list[float] = []
+        for mode in self.dispersity_mode_fits:
+            diff_coeffs.append(mode.diffusion_coefficient)
+
+        return diff_coeffs
+
+    def get_particle_diameters(self) -> list[float]:
+        particle_diameters: list[float] = []
+        for mode in self.dispersity_mode_fits:
+            particle_diameters.append(
+                diameter_calculator(
+                    mode.diffusion_coefficient,
+                    self.viscosity,
+                    self.temperature,
+                    self.micrometre_per_pixel,
+                    self.framerate,
+                )
+            )
+
+        return particle_diameters
 
 
 # @jit(parallel=True)
@@ -437,11 +504,15 @@ class DDM:
         self,
         stack: Framestack,
         framerate: float,
+        temperature: float,
+        viscosity: float,
         micrometre_per_pixel: float,
         workers: Optional[int] = None,
     ) -> None:
         self.stack = stack
         self.framerate = framerate
+        self.temperature = temperature
+        self.viscosity = viscosity
         self.micrometre_per_pixel = micrometre_per_pixel
 
         self.taus: Optional[np.ndarray] = None
@@ -466,12 +537,20 @@ class DDM:
         folder: Path,
         framerate: float,
         micrometre_per_pixel: float,
+        temperature: float,
+        viscosity: float,
         glob_pattern: str = "*.pgm",
     ) -> DDM:
 
         stack = Framestack.from_folder(folder, glob_pattern=glob_pattern)
 
-        return cls(stack, framerate, micrometre_per_pixel)
+        return cls(
+            stack=stack,
+            framerate=framerate,
+            micrometre_per_pixel=micrometre_per_pixel,
+            temperature=temperature,
+            viscosity=viscosity,
+        )
 
     def get_differential_spectrum(self, idx1: int, idx2: int) -> np.ndarray:
         diff = differential_spectrum(self.stack[idx1], self.stack[idx2], workers=self.workers)
@@ -613,111 +692,6 @@ class DDM:
         return residuals.T.flatten()
 
     @staticmethod
-    def _array_intermediate_scattering_function(
-        tau_c_0_array: np.ndarray,
-        alpha_array: np.ndarray,
-        beta_array: np.ndarray,
-        times: np.ndarray,
-    ):
-        r"""
-        This is a single $f_i(q, t) = α_i * \exp(-\frac{t}{{γ_i ⋅ τ_ci})
-        """
-        # α * exp(-t/(β * τ_c))
-        # x1 = β * τ_c
-        x1 = tau_c_0_array * beta_array[:, np.newaxis]
-
-        # x2 = exp(-t/(β * τ_c))
-        x2 = np.exp(-times / x1[:, :, np.newaxis])
-
-        # x3 = A * exp(-t(β * τ_c))
-        x3 = np.einsum("ji,ijt->ijt", alpha_array, x2)
-
-        # sum over i's
-        F = np.sum(x3, 0)
-
-        return F
-
-    @staticmethod
-    def _array_image_structure_function(
-        a_array: np.ndarray,
-        b_array: np.ndarray,
-        tau_c_0_array: np.ndarray,
-        alpha_array: np.ndarray,
-        beta_array: np.ndarray,
-        times: np.ndarray,
-    ):
-        F = DDM._array_intermediate_scattering_function(
-            tau_c_0_array, alpha_array, beta_array, times
-        )
-
-        # I = A * (1 - F) + B
-        # y1 =  1 - F
-        y1 = 1 - F
-
-        # y2 = A * (1 - F)
-        y2 = np.einsum("j,jk->jk", a_array, y1)
-
-        # I = A * (1 - F) + B
-        I = y2 + b_array[:, None]
-
-        return I
-
-    @staticmethod
-    def _array_image_structure_function_wrapper(
-        params: Parameters, iqtaus: np.ndarray, times: np.ndarray, dispersity_order: int
-    ):
-        params_flat_arr = np.array(list(params.valuesdict().values()))
-
-        nqs = iqtaus.shape[-1]
-
-        idx = 0
-
-        size = dispersity_order
-        beta_array = params_flat_arr[idx : idx + size]
-        idx += size
-
-        size = nqs
-        a_array = params_flat_arr[idx : idx + size]
-        idx += size
-
-        size = nqs
-        b_array = params_flat_arr[idx : idx + size]
-        idx += size
-
-        size = nqs
-        tau_c_0_array = params_flat_arr[idx : idx + size]
-        idx += size
-
-        size = nqs * dispersity_order
-        alpha_array = params_flat_arr[idx : idx + size]
-        alpha_array = alpha_array.reshape(nqs, dispersity_order)
-        idx += size
-
-        guess = DDM._array_image_structure_function(
-            a_array,
-            b_array,
-            tau_c_0_array,
-            alpha_array,
-            beta_array,
-            times,
-        )
-
-        return guess
-
-    @staticmethod
-    def _array_objective(
-        params: Parameters, iqtaus: np.ndarray, times: np.ndarray, dispersity_order: int
-    ) -> np.ndarray:
-        guess = DDM._array_image_structure_function_wrapper(params, iqtaus, times, dispersity_order)
-
-        log_guess = np.log(guess)
-        log_experiment = np.log(iqtaus.T)
-
-        residuals = log_experiment - log_guess
-
-        return residuals.ravel()
-
-    @staticmethod
     def _minimizer_result_to_df(minimizer_result: MinimizerResult) -> pd.DataFrame:
         pattern = re.compile(r"^([a-zA-Z_]+)_([0-9]+)?(.*)$")
 
@@ -827,7 +801,7 @@ class DDM:
             objective = self._loop_objective
 
         elif objective_method == "array":
-            objective = self._array_objective
+            objective = array_objective
         else:
             raise ValueError("Bad argument.")
 
@@ -845,10 +819,6 @@ class DDM:
 
             fit_params = fit.params
 
-        fitted_iqtaus = self._array_image_structure_function_wrapper(
-            fit_params, iqtaus, times, dispersity_order
-        )
-
         df = self._minimizer_result_to_df(fit)
         df["q"] = self.iqtaus_to_qs(iqtaus)
 
@@ -859,8 +829,11 @@ class DDM:
             param_df=df,
             dispersity_order=dispersity_order,
             iqtaus=iqtaus,
-            fitted_iqtaus=fitted_iqtaus,
             taus=taus,
+            framerate=self.framerate,
+            micrometre_per_pixel=self.micrometre_per_pixel,
+            temperature=self.temperature,
+            viscosity=self.viscosity,
             times=times,
         )
 
