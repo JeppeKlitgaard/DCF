@@ -1,36 +1,202 @@
 from __future__ import annotations
-from multiprocessing import Value
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
-from re import T
-from typing import Any, Callable, Literal, Optional, Sequence
-from lmfit.parameter import Parameters
-import warnings
+from typing import Any, Literal, Optional, Sequence
 
 import numpy as np
-from numpy.lib.function_base import disp
+import pandas as pd
+
+import lmfit
 import scipy.fft
 import scipy.optimize
 import statsmodels.api as sm
-import lmfit
+from joblib import Parallel, delayed
+from lmfit.minimizer import MinimizerResult
+from lmfit.parameter import Parameters
 from matplotlib import pyplot as plt
 from matplotlib.figure import Figure
+from numba import njit, objmode
 from statsmodels.regression.rolling import RollingOLS
-
-from joblib import Parallel, delayed
-from numba import njit, objmode, prange
-from numba.typed import Dict
-from numba.core import types
-
 from tqdm.auto import tqdm
 
 from ddm.image.frame import Framestack
 from ddm.utils import log_spaced
 
+import re
+
 CPU_COUNT = os.cpu_count()
 
 # Most of this code is lifted shamelessly from https://github.com/MathieuLeocmach/DDM
+
+
+@dataclass
+class MinimizingResult:
+    minimizer_result: MinimizerResult
+    param_df: pd.DataFrame
+    dispersity_order: int
+    iqtaus: np.ndarray
+    taus: np.ndarray
+
+    def plot_image_structure_function_params(self) -> Figure:
+        fig = plt.figure()
+        fig.set_size_inches(10, 10)
+
+        plt.plot(self.param_df["q"], self.param_df["A"], "o", label="A")
+        plt.plot(self.param_df["q"], self.param_df["B"], "o", label="B")
+
+        plt.xscale("log")
+        plt.yscale("log")
+
+        plt.legend()
+
+        plt.xlabel(r"$q\,(\mu m^{-1})$")
+        plt.ylabel(r"$A(q),\, B(q)$")
+
+        return fig
+
+    def fit_diffusion_coefficients(
+        self,
+        fit_fraction: float = 0.75,
+        fit_fraction_minimum: float = 0.05,
+        fit_fraction_step: float = 0.02,
+        minimal_r_squared: float = 0.98,
+        reset_interval: int = 3,
+    ):
+        log_qs = np.log(self.param_df["q"])
+
+        dispersity_mode_fits: list[DispersityModeFitResult] = []
+
+        for i in range(self.dispersity_order):
+            tau_cs = self.param_df[f"tau_c_{i}"]
+
+            log_tau_cs = np.log(tau_cs)
+
+            # Loop over decreasing fit fractions until we give up or find a good match
+            past_attempted_fits: list[dict[str, Any]] = []
+            while True:
+                logx = log_qs.copy()
+                logy = log_tau_cs.copy()
+
+                X = logx
+                X = sm.add_constant(X)
+
+                window = np.ceil(len(log_qs) * fit_fraction).astype(int)
+
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    rolling_ols = RollingOLS(logy, X, window)
+                    result = rolling_ols.fit(reset=reset_interval)
+
+                best_rsq = np.nanmax(result.rsquared)
+
+                if best_rsq >= minimal_r_squared:
+                    break
+
+                if fit_fraction == fit_fraction_minimum:
+                    # Recover best past fit
+                    best_attempt = sorted(
+                        past_attempted_fits, key=lambda fit: fit["best_rsq"], reverse=True
+                    )[0]
+
+                    fit_fraction = best_attempt["fit_fraction"]
+                    window = best_attempt["window"]
+                    result = best_attempt["result"]
+                    best_rsq = best_attempt["best_rsq"]
+
+                    break
+
+                # Save attempted fit
+                past_attempted_fits.append(
+                    {
+                        "fit_fraction": fit_fraction,
+                        "window": window,
+                        "result": result,
+                        "best_rsq": best_rsq,
+                    }
+                )
+
+                fit_fraction = max(fit_fraction - fit_fraction_step, fit_fraction_minimum)
+
+            idx_best_rsq = np.nanargmax(result.rsquared)
+
+            b, a = result.params.iloc[idx_best_rsq]
+
+            b_std_dev, a_std_dev = result.bse.iloc[idx_best_rsq]
+
+            iqmin = idx_best_rsq - window
+            iqmax = idx_best_rsq
+
+            diff_coeff = np.exp(-b)
+
+            dispersity_mode_fit = DispersityModeFitResult(
+                b=b,
+                b_std_dev=b_std_dev,
+                a=a,
+                a_std_dev=a_std_dev,
+                fit_fraction=fit_fraction,
+                window=window,
+                r_squared=best_rsq,
+                diffusion_coefficient=diff_coeff,
+                idx_best_rsq=idx_best_rsq,
+                tau_range=(iqmin, iqmax),
+            )
+
+            dispersity_mode_fits.append(dispersity_mode_fit)
+
+        fit_result = FitResult(
+            minimizer_result=self.minimizer_result,
+            param_df=self.param_df,
+            dispersity_order=self.dispersity_order,
+            iqtaus=self.iqtaus,
+            taus=self.taus,
+            dispersity_mode_fits=dispersity_mode_fits,
+        )
+
+        return fit_result
+
+
+@dataclass
+class DispersityModeFitResult:
+    b: float
+    b_std_dev: float
+    a: float
+    a_std_dev: float
+    fit_fraction: float
+    window: int
+    r_squared: float
+    diffusion_coefficient: float
+    idx_best_rsq: int
+    tau_range: tuple[int, int]
+
+
+@dataclass
+class FitResult(MinimizingResult):
+    dispersity_mode_fits: list[DispersityModeFitResult]
+
+    def plot_diffusion_coeff_fit(self) -> Figure:
+        fig = plt.figure()
+        fig.set_size_inches(20, 10)
+
+        for i in range(self.dispersity_order):
+            tau_cs = self.param_df[f"tau_c_{i}"]
+
+            qs = self.param_df["q"]
+
+            log_qs = np.log(qs)
+
+            mode_fit = self.dispersity_mode_fits[i]
+
+            fitted_y = mode_fit.a * log_qs + mode_fit.b
+
+            plt.plot(qs, tau_cs, "o", label=f"tau_c_{i}")
+            plt.plot(qs, np.exp(fitted_y), label=f"lin. fit of ({i})")
+            plt.axvspan(qs[mode_fit.tau_range[0]], qs[mode_fit.tau_range[1]], color=(0.9, 0.9, 0.9))
+
+            plt.xscale("log")
+            plt.yscale("log")
+
+        return fig
 
 
 # @jit(parallel=True)
@@ -258,51 +424,11 @@ class DDM:
         iqtaus = ddm(self.stack, taus, max_couples=max_couples, progress_bar=progress_bar)
 
         self.taus = taus
-
         self.iqtaus = iqtaus
 
         return iqtaus
 
     # Post analyse tools
-
-    @staticmethod
-    def _log_isf_monodisperse(parameters: Sequence[Any], taus: Sequence[float]) -> np.ndarray:
-        r"""
-        $$
-        I(q, τ) = A(q) * \qty[1 - f(q, τ)] + B(q)
-        $$
-
-        Where, for Brownian Motion:
-        $$
-        f(q, τ) = \exp{\frac{-τ}{τ_c(q)}}
-        $$
-
-        We fit one Fourier Mode at a time.
-
-        Our parameters are:
-        [0]: A
-        [1]: B
-        [2]: tau_c
-
-        """
-        A = parameters[0]
-        B = parameters[1]
-        tau_c = parameters[2]
-
-        f = np.exp(-taus / tau_c)
-        # print(f)
-
-        I = A * (1 - f) + B
-        # print(I)
-
-        return np.log(I)
-
-    @staticmethod
-    def _isf_fitter(parameters: Sequence[Any], taus: Sequence[float], log_iqtau: Any) -> Any:
-        x = DDM._log_isf_monodisperse(parameters, taus) - log_iqtau
-
-        return x
-
 
     @staticmethod
     def _loop_intermediate_scattering_function(
@@ -341,7 +467,9 @@ class DDM:
         return I
 
     @staticmethod
-    def _loop_objective(params: Parameters, iqtaus: np.ndarray, times: np.ndarray, dispersity_order):
+    def _loop_objective(
+        params: Parameters, iqtaus: np.ndarray, times: np.ndarray, dispersity_order
+    ):
         residuals = 0.0 * iqtaus.T
 
         for j, iqtau in enumerate(iqtaus.T):
@@ -454,22 +582,62 @@ class DDM:
 
         return residuals.ravel()
 
-    def fit_image_structure_functions_lmfit(
+    @staticmethod
+    def _minimizer_result_to_df(minimizer_result: MinimizerResult) -> pd.DataFrame:
+        pattern = re.compile(r"^([a-zA-Z_]+)_([0-9]+)?(.*)$")
+
+        data_dict = {}
+        beta_dict = {}
+        for param in minimizer_result.params:
+            if param.startswith("beta_"):
+                beta_dict[param] = minimizer_result.params[param]
+                continue
+
+            match = pattern.fullmatch(param)
+
+            idx = int(match.group(2))
+            new_name = match.group(1) + match.group(3)
+
+            if new_name not in data_dict:
+                data_dict[new_name] = []
+
+            assert idx == len(data_dict[new_name])
+            data_dict[new_name].append(minimizer_result.params[match.group(0)].value)
+
+        df = pd.DataFrame.from_dict(data_dict)
+
+        for beta_name, beta in beta_dict.items():
+            i = int(beta_name.removeprefix("beta_"))
+            if i == 0:
+                continue
+
+            df[f"tau_c_{i}"] = df["tau_c_0"] / beta
+
+        return df
+
+    def fit_image_structure_functions_polydisperse(
         self,
         dispersity_order: int,
+        iqtaus: Optional[np.ndarray] = None,
+        taus: Optional[np.ndarray] = None,
         method_sequence: Optional[list[str]] = None,
         objective_method: Literal["loop", "array"] = "array",
         max_nfev: Optional[int] = None,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> MinimizingResult:
 
         if not method_sequence:
             method_sequence = ["leastsq"]
 
-        self._require_attr("iqtaus")
-        self._require_attr("taus")
+        if not iqtaus:
+            self._require_attr("iqtaus")
+            iqtaus = self.iqtaus
 
-        iqtaus = self.iqtaus[: self.T_MAX]  # Don't fit last 6
-        times = self.taus_to_times(self.taus[: self.T_MAX])
+        if not taus:
+            self._require_attr("taus")
+            taus = self.taus
+
+        iqtaus = iqtaus[: self.T_MAX]  # Don't fit last 6
+        times = self.taus_to_times(taus[: self.T_MAX])
 
         fit_params = lmfit.Parameters()
 
@@ -520,8 +688,6 @@ class DDM:
                 other_alphas = [f"alpha_{j}_{i}" for i in range(dispersity_order) if i != 0]
                 fit_params[f"alpha_{j}_0"].expr = f"1-{'-'.join(['0', *other_alphas])}"
 
-
-
         if objective_method == "loop":
             objective = self._loop_objective
         elif objective_method == "array":
@@ -543,10 +709,61 @@ class DDM:
 
             fit_params = fit.params
 
-        print("Done.")
-        return fit
+        df = self._minimizer_result_to_df(fit)
+        df["q"] = self.iqtaus_to_qs(iqtaus)
 
-    def fit_image_structure_functions(self) -> tuple[np.ndarray, np.ndarray]:
+        print("Done.")
+
+        result = MinimizingResult(
+            minimizer_result=fit,
+            param_df=df,
+            dispersity_order=dispersity_order,
+            iqtaus=iqtaus,
+            taus=taus,
+        )
+
+        return result
+
+    @staticmethod
+    def _log_isf_monodisperse(parameters: Sequence[Any], taus: Sequence[float]) -> np.ndarray:
+        r"""
+        $$
+        I(q, τ) = A(q) * \qty[1 - f(q, τ)] + B(q)
+        $$
+
+        Where, for Brownian Motion:
+        $$
+        f(q, τ) = \exp{\frac{-τ}{τ_c(q)}}
+        $$
+
+        We fit one Fourier Mode at a time.
+
+        Our parameters are:
+        [0]: A
+        [1]: B
+        [2]: tau_c
+
+        """
+        A = parameters[0]
+        B = parameters[1]
+        tau_c = parameters[2]
+
+        f = np.exp(-taus / tau_c)
+        # print(f)
+
+        I = A * (1 - f) + B
+        # print(I)
+
+        return np.log(I)
+
+    @staticmethod
+    def _isf_fitter(parameters: Sequence[Any], taus: Sequence[float], log_iqtau: Any) -> Any:
+        x = DDM._log_isf_monodisperse(parameters, taus) - log_iqtau
+
+        return x
+
+    # TODO: Refactor
+    def fit_image_structure_functions_monodisperse(self) -> tuple[np.ndarray, np.ndarray]:
         self._require_attr("iqtaus")
         self._require_attr("taus")
 
@@ -570,26 +787,6 @@ class DDM:
 
         # Return last params for inspection
         return (fitting_matrix, params)
-
-    def plot_image_structure_function_params(self) -> Figure:
-        self._require_attr("iqtaus")
-        self._require_attr("isf_params")
-
-        qs = self.iqtaus_to_qs(iqtaus=self.iqtaus)
-
-        fig = plt.figure()
-        fig.set_size_inches(10, 10)
-
-        plt.plot(qs, self.isf_params[:, 0], "o")  # A
-        plt.plot(qs, self.isf_params[:, 1], "o")  # B
-
-        plt.xscale("log")
-        plt.yscale("log")
-
-        plt.xlabel(r"$q\,(\mu m^{-1})$")
-        plt.ylabel(r"$A(q),\, B(q)$")
-
-        return fig
 
     @staticmethod
     def _calculate_delta_t_qs(tau_range: tuple[int, int], num_delta_t_lines: int) -> np.ndarray:
@@ -661,6 +858,7 @@ class DDM:
 
     def plot_image_structure_functions_tau_c(
         self,
+        fit_df: pd.DataFrame,
         tau_range: Optional[tuple[int, int]] = None,
         *,
         num_delta_t_lines: int = 10,
@@ -669,6 +867,8 @@ class DDM:
             self._require_attr("tau_range")
             tau_range = self.tau_range
 
+        qs = fit_df["q"]
+
         self._require_attr("isf_params")
         self._require_attr("taus")
         self._require_attr("iqtaus")
@@ -676,7 +876,6 @@ class DDM:
         fig = plt.figure(figsize=(20, 8))
 
         times = self.taus_to_times(self.taus)
-        qs = self.iqtaus_to_qs(self.iqtaus)
 
         delta_t_qs = self._calculate_delta_t_qs(
             tau_range=tau_range, num_delta_t_lines=num_delta_t_lines
